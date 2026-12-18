@@ -10,9 +10,15 @@ import {
   getTerminalFont,
   resolveWorkingDirectory,
 } from "../config";
+import { agentExtensionPath } from "../bridge/agentExtension";
+import { errorMessage } from "../bridge/protocol";
+import type { AgentBridge } from "../bridge/server";
 import { parseTerminalMessage } from "../messages";
+import { startIntegrationCheck } from "./integrationCheck";
 import { PtySession } from "./ptySession";
 import { buildTerminalHtml } from "./terminalHtml";
+
+const INTEGRATION_CHECK_DELAY_MS = 20000;
 
 export class TerminalViewProvider implements vscode.WebviewViewProvider {
   static readonly viewType = "ohMyPi.terminal";
@@ -26,8 +32,14 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
   #viewDisposables: vscode.Disposable[] = [];
   #globalDisposables: vscode.Disposable[] = [];
   #pendingSend: string | undefined;
+  #integrationCheck: (() => void) | undefined;
+  #bridge: AgentBridge | undefined;
 
-  constructor(private readonly extensionUri: vscode.Uri) {
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    bridge?: AgentBridge,
+  ) {
+    this.#bridge = bridge;
     this.#globalDisposables.push(
       vscode.window.onDidChangeActiveColorTheme(() => this.#syncAppearance()),
       vscode.workspace.onDidChangeConfiguration((e) => {
@@ -53,6 +65,7 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this.#clearViewDisposables();
+    this.#endBridgeSession();
     this.#pty.dispose();
     this.#resetSessionState();
     this.#view = webviewView;
@@ -106,6 +119,7 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
       }),
       webviewView.onDidDispose(() => {
         this.#clearViewDisposables();
+        this.#endBridgeSession();
         this.#pty.dispose();
         this.#view = undefined;
         this.#resetSessionState();
@@ -151,8 +165,10 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
       d.dispose();
     }
     this.#globalDisposables = [];
+    this.#endBridgeSession();
     this.#pty.dispose();
     this.#view = undefined;
+    this.#bridge?.dispose();
   }
 
   #setWebviewHtml(webview: vscode.Webview): void {
@@ -207,8 +223,9 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
         });
       },
       (err) => {
-        const message = err instanceof Error ? err.message : String(err);
-        void vscode.window.showErrorMessage(`Oh My Pi: cannot open ${filePath} — ${message}`);
+        void vscode.window.showErrorMessage(
+          `Oh My Pi: cannot open ${filePath} — ${errorMessage(err)}`,
+        );
       },
     );
   }
@@ -255,6 +272,10 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
     this.#spawned = true;
     this.#exited = false;
 
+    const bridge = this.#bridge;
+    const credentials = bridge?.beginSession();
+    const epoch = bridge?.sessionEpoch;
+
     try {
       this.#pty.spawn({
         executable: getExecutable(),
@@ -262,18 +283,23 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
         cwd: resolveWorkingDirectory(),
         cols: this.#cols,
         rows: this.#rows,
+        extensionPath: bridge ? agentExtensionPath(this.extensionUri.fsPath) : undefined,
+        bridge: credentials ?? null,
         onData: (data) => {
           this.#view?.webview.postMessage({ type: "data", data });
         },
         onExit: (code) => {
           this.#exited = true;
           this.#spawned = false;
+          this.#endBridgeSession();
           this.#view?.webview.postMessage({ type: "exit", code });
         },
       });
+      this.#scheduleIntegrationCheck(epoch);
     } catch (err) {
       this.#spawned = false;
-      const message = err instanceof Error ? err.message : String(err);
+      this.#endBridgeSession();
+      const message = errorMessage(err);
       void vscode.window.showErrorMessage(`Oh My Pi: failed to start omp — ${message}`);
       this.#view?.webview.postMessage({
         type: "data",
@@ -289,11 +315,48 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider {
   }
 
   #restart(): void {
+    this.#endBridgeSession();
     this.#pty.dispose();
     this.#spawned = false;
     this.#exited = false;
     this.#view?.webview.postMessage({ type: "clear" });
     this.#ensurePty();
+  }
+
+  #scheduleIntegrationCheck(epoch: number | undefined): void {
+    this.#clearIntegrationCheck();
+    const bridge = this.#bridge;
+    if (!bridge) {
+      return;
+    }
+    this.#integrationCheck = startIntegrationCheck({
+      timeoutMs: INTEGRATION_CHECK_DELAY_MS,
+      state: () => ({
+        spawned: this.#spawned,
+        exited: this.#exited,
+        bridgeAvailable: bridge.available,
+        sessionEpoch: bridge.sessionEpoch,
+        expectedEpoch: epoch,
+        sessionConfirmed: bridge.sessionConfirmed,
+      }),
+      warn: () => {
+        void vscode.window.showWarningMessage(
+          "Oh My Pi: The omp session did not load the VS Code integration extension. If ohMyPi.executablePath uses a wrapper script, make sure it forwards all arguments (including --extension).",
+        );
+      },
+    });
+  }
+
+  #clearIntegrationCheck(): void {
+    if (this.#integrationCheck !== undefined) {
+      this.#integrationCheck();
+      this.#integrationCheck = undefined;
+    }
+  }
+
+  #endBridgeSession(): void {
+    this.#clearIntegrationCheck();
+    this.#bridge?.endSession();
   }
 
   #resetSessionState(): void {

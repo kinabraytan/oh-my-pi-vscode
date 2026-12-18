@@ -12,7 +12,11 @@
     "noUnusedParameters": true,
     "noImplicitReturns": true,
     "outDir": "dist",
-    "types": ["node"]
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "vscode": ["./node_modules/vscode-types-modern/index.d.ts"]
+    }
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }
