@@ -1,5 +1,6 @@
 import * as pty from "@lydell/node-pty";
 
+import type { BridgeCredentials } from "../bridge/protocol";
 import { buildPtyEnv, buildSpawnCommand } from "../spawn";
 
 export type PtySessionOptions = {
@@ -8,6 +9,8 @@ export type PtySessionOptions = {
   cwd: string;
   cols: number;
   rows: number;
+  extensionPath?: string;
+  bridge?: BridgeCredentials | null;
   onData: (data: string) => void;
   onExit: (code: number) => void;
 };
@@ -20,14 +23,16 @@ export class PtySession {
   spawn(opts: PtySessionOptions): void {
     this.dispose();
 
-    const { file, args } = buildSpawnCommand(opts.executable);
+    const { file, args } = buildSpawnCommand(opts.executable, {
+      extensionPath: opts.extensionPath,
+    });
 
     this.#proc = pty.spawn(file, args, {
       name: "xterm-256color",
       cols: opts.cols,
       rows: opts.rows,
       cwd: opts.cwd,
-      env: buildPtyEnv(opts.profile),
+      env: buildPtyEnv(opts.profile, opts.bridge),
     });
 
     this.#dataDisposable = this.#proc.onData(opts.onData);

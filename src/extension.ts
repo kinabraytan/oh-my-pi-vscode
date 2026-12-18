@@ -1,9 +1,48 @@
 import * as vscode from "vscode";
 
+import { createBrowserHandlers } from "./bridge/browserService";
+import { createEditorHandlers } from "./bridge/editorService";
+import { errorMessage } from "./bridge/protocol";
+import { AgentBridge } from "./bridge/server";
+import { createVscodeBrowserApi } from "./bridge/vscodeBrowserApi";
+import { createVscodeEditorApi, type VscodeEditorHost } from "./bridge/vscodeEditorApi";
 import { TerminalViewProvider } from "./terminal/TerminalViewProvider";
 
-export function activate(context: vscode.ExtensionContext): void {
-  const provider = new TerminalViewProvider(context.extensionUri);
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const bridge = new AgentBridge();
+  try {
+    await bridge.start();
+  } catch (err) {
+    console.warn(`[ohMyPi] Agent bridge unavailable: ${errorMessage(err)}`);
+  }
+
+  if (bridge.available) {
+    const editorHost: VscodeEditorHost = {
+      workspace: vscode.workspace,
+      window: vscode.window,
+      TabInputText: vscode.TabInputText,
+      Uri: vscode.Uri,
+      Position: vscode.Position,
+      Range: vscode.Range,
+      Selection: vscode.Selection,
+      WorkspaceEdit: vscode.WorkspaceEdit,
+      TextEditorRevealType: vscode.TextEditorRevealType,
+    };
+    const editorHandlers = createEditorHandlers(createVscodeEditorApi(editorHost));
+    const browserHandlers = createBrowserHandlers(
+      createVscodeBrowserApi(vscode.lm, () => new vscode.CancellationTokenSource()),
+    );
+    for (const handlers of [editorHandlers, browserHandlers]) {
+      for (const [method, handler] of Object.entries(handlers)) {
+        bridge.register(method, handler);
+      }
+    }
+  }
+
+  const provider = new TerminalViewProvider(
+    context.extensionUri,
+    bridge.available ? bridge : undefined,
+  );
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(TerminalViewProvider.viewType, provider, {
