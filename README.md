@@ -54,6 +54,46 @@ Available from the editor's right-click menu or the Command Palette:
 | **Send Selection to omp** | The exact selected text — or the active line if nothing is selected. |
 | **Send File Path to omp** | The workspace-relative file path, then Enter. |
 
+### Agent integration (editor and browser tools)
+
+When the panel starts `omp`, the extension also starts a private loopback bridge for that VS Code window and loads a bundled omp extension with `--extension <extension>/dist/omp-ide-bridge.mjs`. The child process receives a fresh endpoint and bearer token through its environment (`OMP_IDE_BRIDGE_URL` and `OMP_IDE_BRIDGE_TOKEN`) — never through command arguments, files, logs, or terminal output. No manual omp configuration is required.
+
+From the existing sidebar session, omp can call these tools:
+
+| Tool | Purpose | Approval tier |
+|------|---------|---------------|
+| `vscode_get_active_editor` | Active editor path, root, selection, version, and in-memory text (including unsaved changes) | read |
+| `vscode_list_open_editors` | Open text editors with dirty state, version, and active marker | read |
+| `vscode_get_workspace_tree` | Workspace folders (multi-root aware) and a bounded file tree | read |
+| `vscode_read_file` | Read a workspace file from VS Code's in-memory document state | read |
+| `vscode_open_file` | Open a workspace file in VS Code without discarding unsaved changes | write |
+| `vscode_edit_file` | Apply range edits through VS Code using a document-version precondition | write |
+| `vscode_open_browser_page`, `vscode_read_page`, `vscode_screenshot_page`, `vscode_navigate_page`, `vscode_click_element`, `vscode_drag_element`, `vscode_hover_element`, `vscode_type_in_page`, `vscode_run_playwright_code`, `vscode_handle_dialog`, `vscode_list_browser_pages` | Inspect and interact with the VS Code integrated browser using its built-in agent tools | read / write |
+
+Behavior and permissions:
+
+- **Approvals** — read tools use omp's `read` approval tier and write tools use omp's `write` tier, so omp's existing tool-approval settings still apply.
+- **Edits** — `vscode_edit_file` requires the document version returned by a prior read. If the document changed since then, or a range is invalid or overlapping, the edit is rejected without touching the document. Edits modify VS Code's in-memory document and are not saved automatically; unrelated unsaved content is preserved.
+- **Workspace confinement** — file operations resolve paths (including symlinks) and reject anything outside the workspace roots.
+- **Browser sharing** — browser tools are discovered from VS Code's `vscode.lm` tool API and invoked through it, so VS Code's page-sharing, consent, navigation, and revocation controls are preserved. Screenshots stay image content parts. An unshared page cannot be read without the user sharing it.
+- **Session isolation** — the bridge binds to `127.0.0.1` on an ephemeral port. Each omp process gets its own bearer token; restarting the terminal rotates credentials, closing the panel or restarting the session invalidates the old channel, and disposing the extension closes the server. Requests with missing/wrong credentials, browser-origin/cross-site headers, or malformed bodies are rejected before any action runs. Same-user processes that can read the child process environment are within the local trust boundary.
+- **Wrapper executables** — if `ohMyPi.executablePath` points at a wrapper script, the wrapper must forward all arguments (including `--extension`). If the omp session does not load the integration extension, the panel shows a warning after startup instead of modifying your configuration.
+
+Supported VS Code versions:
+
+- **Editor and workspace tools** — VS Code 1.85+ (the extension's existing minimum).
+- **Integrated browser tools** — require VS Code 1.110+ with the built-in agent browser tools enabled (validated against VS Code 1.151). On older hosts or when browser tools are disabled, browser tool calls return a clear unavailable error and editor/workspace tools continue to work.
+
+Limitations:
+
+- Desktop VS Code only; the extension is not supported in VS Code for the Web.
+- Editor tools cover text documents. `vscode_edit_file` does not save files; use VS Code's normal save flow or omp's own file tools when a save is required.
+- Browser capabilities, available page actions, and prompts are owned by VS Code's integrated browser tool implementation.
+
+Uninstall behavior:
+
+- Removing or disabling the extension stops the bridge and removes the bundled agent tools. The extension writes no project files or user configuration. A terminal already running keeps working, but its tool calls will report that the bridge is unreachable until the terminal is restarted; closing VS Code stops the loopback server.
+
 ## Settings
 
 | Setting | Default | Description |
@@ -115,6 +155,8 @@ Press **F5** in VS Code to launch an Extension Development Host.
 
 ```
 Activity Bar → Webview (xterm.js + WebGL) ↔ Extension Host ↔ @lydell/node-pty → omp
+                                                  ↕ loopback HTTP bridge (per-window bearer token)
+                                        VS Code workspace/editor APIs and vscode.lm browser tools
 ```
 
 ## License
